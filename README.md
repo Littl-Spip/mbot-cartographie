@@ -229,3 +229,76 @@ bas, choc accéléromètre et transition ligne déclenchent/journalisent ;
 chambre synthétique 300×240 cm, 9 scans, 11 192 cases libres,
 585 cases obstacle, pied de chaise conservé. `py_compile` serveur +
 robot OK. **Non retesté sur le vrai mBot2 après correction.**
+
+## Correction « Nouvelle carte » noire (2026-12-24)
+
+Retour réel : carte affichée au démarrage, clic **Nouvelle carte** →
+écran noir, puis robot qui tourne sans carte en live.
+
+Causes prouvées en reproduction :
+
+- Un seul scan ne dépassait les seuils d'affichage confirmé
+  (libre < -0,3 / obstacle > 0,6) que près du robot : sur un mur à
+  170 cm, **4 051 cases sur 4 654 restaient invisibles**, dont tout
+  le mur (poids obstacle 0,45). La carte paraissait noire/vide alors
+  que le scan était intégré.
+- La page avalait toutes les erreurs en silence (`catch(e){}`) et ne
+  dessinait même pas le robot quand aucune case confirmée n'existait :
+  aucun diagnostic possible.
+- Le reset ne levait pas la pause, ne sauvegardait pas la carte vide
+  (l'ancienne pouvait revenir avec `--charger`), et ne distinguait
+  ni session robot ni époque de carte : un `scan_id` reparti à 1
+  après redémarrage pouvait être confondu avec un doublon, et un
+  résultat de consigne d'avant le reset pouvait déplacer la pose de
+  la nouvelle carte.
+
+Correction :
+
+- **Cases provisoires affichées dès le premier scan** : libre
+  provisoire bleu clair, obstacle provisoire rouge clair. Les seuils
+  confirmés restent ceux de la navigation, rien n'est inventé, on
+  voit simplement ce que le premier scan sait déjà.
+- Robot dessiné même sans aucune case, message visible
+  « Nouvelle carte : en attente du premier scan », erreurs page/API
+  affichées en rouge dans le panneau, diagnostic serveur en jaune.
+- **Époque de carte** incrémentée à chaque Nouvelle carte +
+  **session robot** envoyée par le CyberPi à chaque départ bouton B :
+  premier scan toujours accepté après reset ou redémarrage, seule une
+  retransmission exacte est ignorée. Ancien programme robot sans
+  `session_id`/`scan_id` toujours accepté.
+- Reset complet : carte, pose, cycle, cible, évasion, journal,
+  compteurs, pause levée, capteurs périmés effacés, carte vide
+  sauvegardée immédiatement, offset gyro resynchronisé au premier scan.
+
+### Procédure exacte « Nouvelle carte »
+
+1. Cliquer **Nouvelle carte** et confirmer.
+2. **Replacer le robot au point de départ, cap dans la direction de
+   départ** : le serveur repart de la pose (0, 0, cap de départ) et
+   ne peut pas deviner où le robot physique se trouve. Sans ça, la
+   nouvelle carte sera tournée/décalée, ce n'est pas un bug d'écran.
+3. Appuyer sur le **bouton B** si le robot attend, sinon le scan
+   suivant suffit : la carte doit apparaître immédiatement, d'abord
+   en couleurs provisoires, puis confirmées au fil des scans.
+4. Si l'écran reste noir, lire le panneau avant de tout redémarrer :
+   - « en attente du premier scan » + scans reçus à 0 : le robot n'a
+     pas encore envoyé de scan (bouton B, Wi-Fi, serveur PC lancé ?).
+   - scans reçus > 0 mais intégrés à 0 : regarder le diagnostic jaune
+     et les scans ignorés.
+   - erreur rouge page/API : serveur PC arrêté ou page à recharger
+     (Ctrl+F5) après mise à jour du serveur.
+   - compteurs : **reçus** = messages scan arrivés au PC,
+     **intégrés** = scans réellement ajoutés à la carte,
+     **ignorés** = doublons exacts, **cases affichées** = confirmé +
+     provisoire, **epoch** = numéro de la carte courante.
+5. Redémarrage complet seulement si le diagnostic ne suffit pas :
+   arrêter le serveur PC, relancer `python serveur_pc.py` **sans**
+   `--charger` pour une carte vierge, recharger la page, robot au
+   départ, bouton B.
+
+Tests : `python3 test_nouvelle_carte.py` (sortie 0) reproduit le mur
+à 170 cm invisible avant correction, le reset pendant pause, le
+premier scan visible après reset, le redémarrage robot `scan_id=1`,
+l'ancien format sans `scan_id`, l'évasion d'angle et le pied de
+chaise en chambre synthétique. **Non retesté sur le vrai mBot2 après
+cette correction.**

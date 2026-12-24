@@ -475,13 +475,32 @@ class Mbot(object):
         self.d_laterale_moy = 0.0
         self.dernier_resultat = {}
         self.scan_id = 0
+        self.session_compteur = 0
+        self.session_id = "session-0"
         try:
             console.set_font(12)
         except Exception:
             pass
         afficher('Bonjour')
 
+    def nouvelle_session(self):
+        # Nouvelle session a chaque depart : le PC distingue un
+        # redemarrage robot (scan_id repart a 1) d'un doublon.
+        self.session_compteur += 1
+        self.scan_id = 0
+        try:
+            self.session_id = "%d-%d" % (
+                int(time.time()), self.session_compteur)
+        except Exception:
+            self.session_id = "session-%d" % self.session_compteur
+        try:
+            reset_yaw()
+        except Exception:
+            pass
+        self.drift = 0.0
+
     def demarrer(self):
+        self.nouvelle_session()
         afficher("Bouton B pour partir")
         while not self.capteurs.bouton_b():
             time.sleep(0.02)
@@ -711,6 +730,7 @@ class Mbot(object):
         self.scan_id += 1
         accel = self.capteurs.acceleration()
         donnees = {
+            "session_id": self.session_id,
             "scan_id": self.scan_id,
             "avant": self.capteurs.scan_distance(),   # 141 mesures, cm
             "bas": self.capteurs.distance_bas(),
@@ -755,6 +775,9 @@ class Mbot(object):
                     resultat = self.exe_consigne(cons, val)
                     payload = dict(resultat)
                     payload["id_consigne"] = donnees["id"]
+                    payload["session_id"] = self.session_id
+                    payload["epoch_carte"] = donnees["donnees"].get(
+                        "epoch_carte")
                     message = self.com.creer_message(
                         self.com.nouvel_id(), "result_act", payload, True)
                     self.com.envoyer_avec_ack(message)
@@ -767,6 +790,7 @@ class Mbot(object):
                             self._verifier_bouton_a()
                             time.sleep(0.05)
                         afficher("Nouvelle session")
+                        self.nouvelle_session()
                         break
                     self.envoyer_capteurs()
             except ArretDemande:

@@ -36,7 +36,11 @@ Ameliorations :
   capteurs recus (avant, arriere, bas, ligne, gyro, encodeurs,
   accelerometre si le robot l'expose), deduplication des scans ;
 - page HTML temps reel (carte nette, journal, reglages simples),
-  sauvegarde JSON (aucun pickle).
+  sauvegarde JSON (aucun pickle) ;
+- correction Nouvelle carte 2026-12-24 : epoch de carte + session
+  robot, premier scan visible immediatement en cases provisoires,
+  robot dessine meme sans case, erreurs page/API visibles, reset
+  complet (pause comprise) sauvegarde vide immediatement.
 """
 import argparse
 import heapq
@@ -64,6 +68,12 @@ RECUL_MAX_CM = 25.0
 MARGE_ARRIERE_CM = 18.0       # ne jamais reculer jusqu'au mur arriere
 EVASION_CYCLES_MAX = 6        # borne dure : jamais 5 minutes en angle
 SANS_PROGRESSION_MAX = 6      # cycles sans deplacement avant strategie
+# Seuils d'affichage : confirme = navigation, provisoire = premier scan
+# visible immediatement sans changer les decisions de navigation.
+SEUIL_OBSTACLE = 0.6
+SEUIL_LIBRE = -0.3
+SEUIL_OBSTACLE_PROVISOIRE = 0.2
+SEUIL_LIBRE_PROVISOIRE = -0.1
 
 
 def normaliser_angle(angle):
@@ -114,9 +124,9 @@ class Carte(object):
         v = self.logodds.get((i, j))
         if v is None:
             return "inconnu"
-        if v > 0.6:
+        if v > SEUIL_OBSTACLE:
             return "obstacle"
-        if v < -0.3:
+        if v < SEUIL_LIBRE:
             return "libre"
         return "inconnu"
 
@@ -373,10 +383,23 @@ class Carte(object):
         return segments[:40]
 
     def statistiques(self):
-        obs = sum(1 for v in self.logodds.values() if v > 0.6)
-        libre = sum(1 for v in self.logodds.values() if v < -0.3)
+        obs = sum(1 for v in self.logodds.values()
+                  if v > SEUIL_OBSTACLE)
+        libre = sum(1 for v in self.logodds.values()
+                    if v < SEUIL_LIBRE)
+        provisoires = sum(
+            1 for v in self.logodds.values()
+            if (SEUIL_OBSTACLE_PROVISOIRE < v <= SEUIL_OBSTACLE)
+            or (SEUIL_LIBRE <= v < SEUIL_LIBRE_PROVISOIRE))
+        affichees = sum(
+            1 for v in self.logodds.values()
+            if v > SEUIL_OBSTACLE_PROVISOIRE
+            or v < SEUIL_LIBRE_PROVISOIRE)
         surface = self.taille_case ** 2 / 10000.0   # m2 par case
         return {"cases_obstacle": obs, "cases_libres": libre,
+                "cases_provisoires": provisoires,
+                "cases_affichees": affichees,
+                "cases_connues": len(self.logodds),
                 "surface_libre_m2": round(libre * surface, 2),
                 "nb_scans": self.nb_scans}
 
@@ -556,6 +579,7 @@ class Capteurs(object):
         self.gyro_deg = None
         self.drift_deg = None
         self.scan_id = None
+        self.session_id = None
         self.accel = None            # dict x/y/z/norme/choc ou None
         self.accel_disponible = False
 
@@ -572,6 +596,7 @@ class Capteurs(object):
         self.gyro_deg = donnees.get("gyro_deg")
         self.drift_deg = donnees.get("drift_deg")
         self.scan_id = donnees.get("scan_id")
+        self.session_id = donnees.get("session_id")
         self.accel = donnees.get("accel")
         self.accel_disponible = bool(donnees.get("accel_disponible"))
 
@@ -633,8 +658,20 @@ class Mbot(object):
         self.journal = []             # commande vs mesure, par cycle
         self.dernier_scan_cle = None
         self.scans_ignores = 0
+        self.scans_recus = 0
+        self.scans_integres = 0
+        self.epoch_carte = 1          # change a chaque Nouvelle carte
+        self.session_robot = None     # change a chaque demarrage robot
+        self.dernier_scan_id = None
+        self.en_attente_premier_scan = True
+        self.gyro_offset_deg = 0.0
+        self.resync_gyro_en_attente = True
+        self.diagnostic = "en attente du premier scan"
+        self.fichier_carte = FICHIER_CARTE
         self.reperes_ligne = []
-        self.verrou = threading.Lock()
+        # RLock : le handler HTTP tient le verrou et appelle
+        # reinitialiser_carte(), qui le reprend sans deadlock.
+        self.verrou = threading.RLock()
 
     # -- journal commande / mesure ---------------------------------------
     def journaliser(self, evenement):
@@ -663,6 +700,63 @@ class Mbot(object):
                               "drift_deg": self.capteurs.drift_deg,
                               "accel": self.capteurs.accel}})
         return (cons, val)
+
+    def reinitialiser_carte(self, source="web"):
+        """Nouvelle carte complete et coherente.
+
+        Epoch incremente : un scan_id deja vu, un ancien format ou un
+        resultat de consigne d'avant le reset ne peuvent plus etre
+        confondus avec la nouvelle carte. Pause levee, capteurs perimes
+        effaces, carte vide sauvegardee tout de suite (l'ancienne ne
+        revient pas au redemarrage avec --charger). Le robot physique
+        doit etre replace au point de depart, cap dans la direction de
+        depart : le serveur ne peut pas deviner sa pose reelle. Le
+        premier scan resynchronise l'offset gyro sur ce cap.
+        """
+        with self.verrou:
+            taille = self.carte.taille_case
+            self.epoch_carte += 1
+            self.carte = Carte(taille)
+            self.capteurs = Capteurs()
+            self.pause = False
+            self.cycle = 0
+            self.poses_recentes = []
+            self.liste_noire = []
+            self.dernieres_consignes = []
+            self.cible_frontiere = None
+            self.cible_cycle = -99
+            self.nav_etat = "exploration"
+            self.evasion_cote = 0
+            self.evasion_etape = None
+            self.evasion_cycles = 0
+            self.evasion_rotations = 0
+            self.evasion_raison = ""
+            self.stop_terminal = False
+            self.stop_raison = ""
+            self.pose_progression = (0.0, 0.0)
+            self.cycles_sans_progression = 0
+            self.journal = []
+            self.dernier_scan_cle = None
+            self.dernier_scan_id = None
+            self.scans_ignores = 0
+            self.scans_recus = 0
+            self.scans_integres = 0
+            self.reperes_ligne = []
+            self.en_attente_premier_scan = True
+            self.resync_gyro_en_attente = True
+            self.etat = "nouvelle carte : en attente du premier scan"
+            self.diagnostic = (
+                "Nouvelle carte (epoch %d) : replacer le robot au "
+                "depart, cap de depart, puis bouton B ou scan suivant"
+                % self.epoch_carte)
+            self.journaliser({"type": "nouvelle_carte",
+                              "source": source,
+                              "epoch_carte": self.epoch_carte})
+            try:
+                self.carte.enregistrer(self.fichier_carte)
+            except Exception as e:
+                self.diagnostic += " ; sauvegarde vide impossible: %s" % e
+            return self.epoch_carte
 
     def _stop(self, raison):
         self.nav_etat = "stop"
@@ -771,7 +865,7 @@ class Mbot(object):
                 self.carte.y += dist * math.sin(r)
                 if isinstance(resultat, dict) and \
                         resultat.get("gyro_deg") is not None:
-                    cible = 90.0 + float(resultat["gyro_deg"])
+                    cible = 90.0 + float(resultat["gyro_deg"]) - self.gyro_offset_deg
                     diff = normaliser_angle(cible - self.carte.theta)
                     if abs(diff) < 25:
                         self.carte.theta = normaliser_angle(
@@ -1047,29 +1141,91 @@ class Mbot(object):
             return self._emettre("avance", round(float(avance), 1))
 
     def integrer_scan_unique(self):
-        """Integre le scan courant une seule fois.
+        """Integre le scan courant une seule fois, par epoch/session.
 
-        Cle = scan_id robot si present, sinon mesures arrondies + pose.
-        Un scan renvoye apres reconnexion/stop ne doit pas etre
-        reintegre : c'etait une source de murs doubles/epaissis.
+        Cle = epoch carte + session robot + scan_id. Nouvelle carte
+        incremente l'epoch, un redemarrage robot change la session
+        (ou fait repartir scan_id a 1, detecte comme nouvelle session
+        implicite pour l'ancien programme sans session_id) : dans les
+        deux cas le premier scan est accepte. Seule une retransmission
+        exacte (meme session, meme scan_id) est ignoree.
         Renvoie True si integre, False si doublon ignore.
         """
         mesures = self.capteurs.distance_avant
         if not mesures:
+            self.diagnostic = "message capteurs sans scan avant"
             return False
-        if self.capteurs.scan_id is not None:
-            cle = ("scan_id", self.capteurs.scan_id)
+        self.scans_recus += 1
+        session = self.capteurs.session_id
+        if session is not None and session != self.session_robot:
+            self.journaliser({"type": "nouvelle_session_robot",
+                              "session_id": session,
+                              "ancienne_session": self.session_robot})
+            self.session_robot = session
+            self.dernier_scan_cle = None
+            self.dernier_scan_id = None
+            self.resync_gyro_en_attente = True
+        scan_id = self.capteurs.scan_id
+        if scan_id is not None and self.dernier_scan_id is not None:
+            if scan_id == self.dernier_scan_id:
+                self.scans_ignores += 1
+                self.diagnostic = (
+                    "scan doublon ignore (session %s, scan_id %s)"
+                    % (self.session_robot, scan_id))
+                self.journaliser({"type": "scan_doublon_ignore",
+                                  "session_id": self.session_robot,
+                                  "scan_id": scan_id})
+                return False
+            if scan_id < self.dernier_scan_id:
+                # Ancien robot sans session_id qui redemarre :
+                # scan_id repart plus bas, ce n'est pas un doublon.
+                self.journaliser({
+                    "type": "session_implicite_scan_id_reparti",
+                    "ancien_scan_id": self.dernier_scan_id,
+                    "nouveau_scan_id": scan_id})
+                self.session_robot = None
+                self.dernier_scan_cle = None
+                self.dernier_scan_id = None
+                self.resync_gyro_en_attente = True
+        if self.resync_gyro_en_attente and \
+                self.capteurs.gyro_deg is not None:
+            # Cap physique actuel = cap carte courant (90 apres reset,
+            # cap conserve si simple reconnexion) : offset gyro cale.
+            self.gyro_offset_deg = float(self.capteurs.gyro_deg) - \
+                (self.carte.theta - 90.0)
+            self.resync_gyro_en_attente = False
+            self.journaliser({"type": "resync_gyro",
+                              "gyro_offset_deg":
+                                  round(self.gyro_offset_deg, 1)})
+        if scan_id is not None:
+            cle = (self.epoch_carte, self.session_robot, scan_id)
         else:
-            cle = ("mesures", tuple(round(float(d), 1) for d in mesures),
+            cle = (self.epoch_carte, "ancien_format",
+                   tuple(round(float(d), 1) for d in mesures),
                    round(self.carte.x), round(self.carte.y),
-                   round(self.carte.theta))
+                   round(self.carte.theta),
+                   self.capteurs.gyro_deg, self.capteurs.distance_bas,
+                   self.capteurs.distance_arriere, self.capteurs.ligne)
         if cle == self.dernier_scan_cle:
             self.scans_ignores += 1
+            self.diagnostic = "scan ancien format identique ignore"
             self.journaliser({"type": "scan_doublon_ignore",
-                              "scan_id": self.capteurs.scan_id})
+                              "scan_id": scan_id})
             return False
         self.dernier_scan_cle = cle
+        self.dernier_scan_id = scan_id
         self.carte.integrer_scan(mesures)
+        self.scans_integres += 1
+        self.en_attente_premier_scan = False
+        stats = self.carte.statistiques()
+        self.diagnostic = (
+            "scan %s integre : %d cases affichees (%d confirmees, "
+            "%d provisoires)" % (
+                scan_id, stats["cases_affichees"],
+                stats["cases_libres"] + stats["cases_obstacle"],
+                stats["cases_provisoires"]))
+        if self.etat.startswith("nouvelle carte"):
+            self.etat = "exploration, cycle %d" % self.cycle
         return True
 
     # -- boucle protocole ---------------------------------------------------
@@ -1094,12 +1250,13 @@ class Mbot(object):
                 self.cycle += 1
                 self.integrer_scan_unique()
                 try:
-                    self.carte.enregistrer()
+                    self.carte.enregistrer(self.fichier_carte)
                 except Exception as e:
                     print("Sauvegarde impossible :", e)
             while self.pause:
                 self.etat = "pause (page web)"
                 time.sleep(0.3)
+            epoch_consigne = self.epoch_carte
             cons, val = self.calculer_consigne()
             print("Cycle %d [%s] consigne %s %s | avant %.1f cm, "
                   "arriere %s cm, bas %s cm, ligne %s, gyro %s, "
@@ -1113,9 +1270,24 @@ class Mbot(object):
                       self.capteurs.drift_deg))
             message = comm.creer_message(
                 comm.nouvel_id(), "consigne",
-                {"cons": cons, "val": val}, True)
+                {"cons": cons, "val": val,
+                 "epoch_carte": epoch_consigne}, True)
             comm.envoyer_avec_ack(message)
             donnees = comm.recevoir(timeout=240)
+            if epoch_consigne != self.epoch_carte:
+                # Nouvelle carte pendant l'execution : le resultat
+                # appartient a l'ancienne carte, il ne doit pas
+                # deplacer la pose de la nouvelle.
+                with self.verrou:
+                    self.journaliser({
+                        "type": "resultat_ancienne_carte_ignore",
+                        "epoch_consigne": epoch_consigne,
+                        "epoch_carte": self.epoch_carte})
+                    self.diagnostic = (
+                        "resultat d'avant Nouvelle carte ignore, "
+                        "en attente du premier scan")
+                faits += 1
+                continue
             if donnees["type"] == "result_act":
                 resultat = donnees["donnees"]
                 if isinstance(resultat, dict):
@@ -1172,10 +1344,14 @@ class Mbot(object):
             carte = self.carte
             cases = []
             for (i, j), v in carte.logodds.items():
-                if v > 0.6:
-                    cases.append([i, j, 2])
-                elif v < -0.3:
-                    cases.append([i, j, 1])
+                if v > SEUIL_OBSTACLE:
+                    cases.append([i, j, 2])       # obstacle confirme
+                elif v < SEUIL_LIBRE:
+                    cases.append([i, j, 1])       # libre confirme
+                elif v > SEUIL_OBSTACLE_PROVISOIRE:
+                    cases.append([i, j, 4])       # obstacle provisoire
+                elif v < SEUIL_LIBRE_PROVISOIRE:
+                    cases.append([i, j, 3])       # libre provisoire
             return {
                 "etat": self.etat,
                 "cycle": self.cycle,
@@ -1188,6 +1364,14 @@ class Mbot(object):
                 "stop_raison": self.stop_raison,
                 "journal": self.journal[-14:],
                 "scans_ignores": self.scans_ignores,
+                "scans_recus": self.scans_recus,
+                "scans_integres": self.scans_integres,
+                "epoch_carte": self.epoch_carte,
+                "session_robot": self.session_robot,
+                "dernier_scan_id": self.dernier_scan_id,
+                "en_attente_premier_scan":
+                    self.en_attente_premier_scan,
+                "diagnostic": self.diagnostic,
                 "reperes_ligne": self.reperes_ligne[-20:],
                 "capteurs": {"avant_cm": round(
                                  self.capteurs.degagement(70, 110), 1),
@@ -1233,8 +1417,10 @@ PAGE_HTML = """<!DOCTYPE html>
  <canvas id="carte" width="760" height="620"></canvas>
  <div class="panneau">
   <div class="legende">
-   <p><span style="background:#f8fafc"></span>Libre</p>
-   <p><span style="background:#ef4444"></span>Obstacle / mur</p>
+   <p><span style="background:#f8fafc"></span>Libre confirmé</p>
+   <p><span style="background:#93c5fd"></span>Libre provisoire (1er scan)</p>
+   <p><span style="background:#ef4444"></span>Obstacle / mur confirmé</p>
+   <p><span style="background:#fca5a5"></span>Obstacle provisoire (1er scan)</p>
    <p><span style="background:#0b1220;border:1px solid #374151"></span>Inconnu</p>
    <p><span style="background:#f59e0b"></span>Robot</p>
   </div>
@@ -1244,6 +1430,8 @@ PAGE_HTML = """<!DOCTYPE html>
   <div><button id="pause">Pause</button>
   <button class="secondaire" id="sauver">Enregistrer la carte</button></div>
   <div><button class="secondaire" id="reset">Nouvelle carte</button></div>
+  <p id="diagnostic" style="font-size:13px;color:#fbbf24"></p>
+  <p id="erreur" style="font-size:13px;color:#f87171"></p>
   <p id="capteurs" style="font-size:13px;color:#9ca3af"></p>
   <label>Journal commande / mesure (rotation ou derive ?)</label>
   <pre id="journal" style="font-size:11px;white-space:pre-wrap;color:#d1d5db"></pre>
@@ -1253,21 +1441,34 @@ PAGE_HTML = """<!DOCTYPE html>
 </main>
 <script>
 const cv=document.getElementById('carte'),ctx=cv.getContext('2d');
-async function reglages(obj){await fetch('/api/reglages',{method:'POST',
- headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});}
+const erreurEl=document.getElementById('erreur');
+function montrerErreur(e){erreurEl.textContent='Erreur page/API : '+(e&&e.message?e.message:e);}
+async function reglages(obj){
+ const r=await fetch('/api/reglages',{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+ if(!r.ok)throw new Error('POST /api/reglages HTTP '+r.status);
+ erreurEl.textContent=''; return r.json();}
 document.getElementById('avance').onchange=e=>reglages({avance_max_cm:+e.target.value});
 document.getElementById('pause').onclick=async e=>{
- const r=await (await fetch('/api/etat')).json();
- await reglages({pause:!r.pause});};
-document.getElementById('sauver').onclick=()=>reglages({enregistrer:true});
-document.getElementById('reset').onclick=()=>{
- if(confirm('Effacer la carte et recommencer ?'))reglages({reinitialiser:true});};
+ try{const r=await (await fetch('/api/etat')).json();
+  await reglages({pause:!r.pause});await maj();}catch(err){montrerErreur(err);}};
+document.getElementById('sauver').onclick=async()=>{
+ try{await reglages({enregistrer:true});await maj();}catch(err){montrerErreur(err);}};
+document.getElementById('reset').onclick=async()=>{
+ if(!confirm('Effacer la carte et recommencer ? Replace le robot au point de depart, cap de depart.'))return;
+ try{await reglages({reinitialiser:true});await maj();}catch(err){montrerErreur(err);}};
 async function maj(){
  try{
-  const d=await (await fetch('/api/etat')).json();
+  const rep=await fetch('/api/etat');
+  if(!rep.ok)throw new Error('GET /api/etat HTTP '+rep.status);
+  const d=await rep.json(); erreurEl.textContent='';
   document.getElementById('etat').textContent=d.etat+' · cycle '+d.cycle;
   document.getElementById('stats').textContent=
-   d.statistiques.surface_libre_m2+' m² libres · '+d.statistiques.nb_scans+' scans';
+   d.statistiques.surface_libre_m2+' m² libres · scans reçus '+d.scans_recus+
+   ' · intégrés '+d.scans_integres+' · ignorés '+d.scans_ignores+
+   ' · cases affichées '+d.statistiques.cases_affichees+
+   ' (provisoires '+d.statistiques.cases_provisoires+') · epoch '+d.epoch_carte;
+  document.getElementById('diagnostic').textContent=d.diagnostic||'';
   document.getElementById('pose').textContent='x '+d.pose.x+' cm · y '+d.pose.y+
    ' cm · cap '+d.pose.theta+'°';
   document.getElementById('pause').textContent=d.pause?'Reprendre':'Pause';
@@ -1280,16 +1481,16 @@ async function maj(){
   document.getElementById('journal').textContent=
    (d.journal||[]).map(j=>JSON.stringify(j)).join('\n');
   ctx.fillStyle='#0b1220';ctx.fillRect(0,0,cv.width,cv.height);
-  if(!d.cases.length)return;
   const t=d.taille_case_cm;
-  let iMin=1e9,iMax=-1e9,jMin=1e9,jMax=-1e9;
+  let iMin=Math.floor(d.pose.x/t)-30,iMax=Math.floor(d.pose.x/t)+30;
+  let jMin=Math.floor(d.pose.y/t)-30,jMax=Math.floor(d.pose.y/t)+30;
   for(const [i,j] of d.cases){iMin=Math.min(iMin,i);iMax=Math.max(iMax,i);
    jMin=Math.min(jMin,j);jMax=Math.max(jMax,j);}
   const marge=4;iMin-=marge;iMax+=marge;jMin-=marge;jMax+=marge;
   const e=Math.min(cv.width/((iMax-iMin+1)*t),cv.height/((jMax-jMin+1)*t));
   const X=x=>(x-iMin*t)*e, Y=y=>cv.height-(y-jMin*t)*e;
   for(const [i,j,v] of d.cases){
-   ctx.fillStyle=v===2?'#ef4444':'#f8fafc';
+   ctx.fillStyle=v===2?'#ef4444':v===4?'#fca5a5':v===3?'#93c5fd':'#f8fafc';
    ctx.fillRect(X(i*t),Y((j+1)*t),Math.ceil(t*e),Math.ceil(t*e));}
   // Murs droits soutenus par les cases : rectangles pleins, pas de traits.
   ctx.fillStyle='#b91c1c';
@@ -1304,7 +1505,13 @@ async function maj(){
   ctx.lineTo(rx+9*Math.cos(a+2.5),ry-9*Math.sin(a+2.5));
   ctx.lineTo(rx+9*Math.cos(a-2.5),ry-9*Math.sin(a-2.5));
   ctx.closePath();ctx.fill();
- }catch(e){}
+  if(d.en_attente_premier_scan||!d.cases.length){
+   ctx.fillStyle='#fbbf24';ctx.font='bold 20px system-ui';
+   ctx.textAlign='center';
+   ctx.fillText('Nouvelle carte : en attente du premier scan',cv.width/2,40);
+   ctx.font='14px system-ui';ctx.fillStyle='#e5e7eb';
+   ctx.fillText('Robot au point de départ, cap de départ, puis bouton B',cv.width/2,64);}
+ }catch(e){montrerErreur(e);}
 }
 maj();setInterval(maj,700);
 </script></body></html>
@@ -1354,23 +1561,9 @@ def creer_serveur_http(robot, port=PORT_HTTP):
                     robot.avance_max_cm = max(
                         20.0, min(60.0, float(reg["avance_max_cm"])))
                 if reg.get("enregistrer"):
-                    robot.carte.enregistrer()
+                    robot.carte.enregistrer(robot.fichier_carte)
                 if reg.get("reinitialiser"):
-                    robot.carte = Carte(robot.carte.taille_case)
-                    robot.poses_recentes = []
-                    robot.liste_noire = []
-                    robot.cycle = 0
-                    robot.cible_frontiere = None
-                    robot.nav_etat = "exploration"
-                    robot.stop_terminal = False
-                    robot.stop_raison = ""
-                    robot.evasion_etape = None
-                    robot.evasion_cycles = 0
-                    robot.cycles_sans_progression = 0
-                    robot.journal = []
-                    robot.dernier_scan_cle = None
-                    robot.scans_ignores = 0
-                    robot.reperes_ligne = []
+                    robot.reinitialiser_carte(source="page_web")
             self._json({"ok": True})
 
     return ThreadingHTTPServer(("0.0.0.0", port), Gestionnaire)
@@ -1403,7 +1596,7 @@ def main():
     except KeyboardInterrupt:
         print("\nArret du serveur PC, carte enregistree.")
         try:
-            robot.carte.enregistrer()
+            robot.carte.enregistrer(robot.fichier_carte)
         except Exception:
             pass
         robot.communication.fermer()
