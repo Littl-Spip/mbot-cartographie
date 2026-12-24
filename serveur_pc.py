@@ -26,11 +26,17 @@ Ameliorations :
   navigation ;
 - murs droits : segments alignes sur l'orientation dominante,
   seulement la ou des cases obstacle les soutiennent (rien d'invente) ;
-- navigation frontier + A*, anti-boucle, avance franche 20 a 40 cm
-  pour minimiser le nombre de scans, pas de rotation sur place en
-  boucle ;
-- page HTML temps reel (carte nette, reglages simples), sauvegarde
-  JSON (aucun pickle).
+- navigation frontier + A*, avance franche 20 a 40 cm pour minimiser
+  les scans ;
+- correction du test reel du 2026-12-23 : machine d'etats d'evasion
+  d'angle bornee (recul capteur arriere, UN cote verrouille, avance de
+  sortie, liste noire, watchdog), interdiction d'alterner +60/-60,
+  stop terminal propre sans boucle reconnexion/stop, journal
+  commande/mesure gyro/encodeurs/drift, fusion legere de tous les
+  capteurs recus (avant, arriere, bas, ligne, gyro, encodeurs,
+  accelerometre si le robot l'expose), deduplication des scans ;
+- page HTML temps reel (carte nette, journal, reglages simples),
+  sauvegarde JSON (aucun pickle).
 """
 import argparse
 import heapq
@@ -47,10 +53,17 @@ PORT_HTTP = 8765
 FICHIER_CARTE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "carte_chambre.json")
 SERVO_MIN, SERVO_MAX = 20, 160
-DIST_LIBRE_FIABLE_CM = 150.0
-DIST_OBSTACLE_MAX_CM = 200.0
+DIST_LIBRE_FIABLE_CM = 120.0  # au-dela, l'ultrason ne prouve pas le libre
+DIST_OBSTACLE_MAX_CM = 180.0
 DECALAGE_CAPTEUR_CM = 7.0     # centre robot -> capteur avant
 RAYON_ROBOT_CM = 9.0          # gonflage des obstacles pour naviguer
+# Evasion d'angle / watchdog (cycles = scans + consignes).
+DEGAGEMENT_BLOQUE_CM = 30.0   # devant plus pres : avance impossible
+DEGAGEMENT_SORTIE_CM = 38.0   # devant assez libre pour sortir
+RECUL_MAX_CM = 25.0
+MARGE_ARRIERE_CM = 18.0       # ne jamais reculer jusqu'au mur arriere
+EVASION_CYCLES_MAX = 6        # borne dure : jamais 5 minutes en angle
+SANS_PROGRESSION_MAX = 6      # cycles sans deplacement avant strategie
 
 
 def normaliser_angle(angle):
@@ -84,6 +97,9 @@ class Carte(object):
         self.historique = [(0.0, 0.0, 90.0)]
         self.nb_scans = 0
         self.derniere_correction = (0.0, 0.0, 0.0)
+        # Obstacles proches (pied de chaise) proteges temporairement
+        # contre l'effacement par les rayons libres des scans suivants.
+        self.obstacles_proches = {}  # (i,j) -> scan d'expiration
 
     # -- grille ---------------------------------------------------------
     def cellule(self, x, y):
@@ -142,6 +158,16 @@ class Carte(object):
                 if voisins and not proches:
                     out.append(-1.0)   # pic lointain isole
                     continue
+                # Mediane locale seulement au loin : elle casse les arcs
+                # dus au bruit sans effacer un pied de chaise proche,
+                # volontairement conserve tel quel ci-dessous.
+                fenetre = sorted(v for v in (mesures[k - 1] if k else d,
+                                             d,
+                                             mesures[k + 1]
+                                             if k + 1 < n else d)
+                                 if v and v > 2)
+                if len(fenetre) == 3:
+                    d = fenetre[1]
             out.append(float(d))
         return out
 
@@ -160,7 +186,7 @@ class Carte(object):
     def scan_matching(self, mesures):
         """Recale la pose sur les obstacles connus avant integration.
 
-        Recherche bornee (+/-6 cm, +/-6 degres) maximisant le nombre
+        Recherche bornee (+/-5 cm, +/-4 degres) maximisant le nombre
         d'extremites de rayons tombant sur / pres d'une case obstacle
         connue, avec penalite sur l'ampleur de la correction. N'applique
         rien si la carte est trop pauvre ou si le gain est faible :
@@ -192,9 +218,9 @@ class Carte(object):
         base = score(0.0, 0.0, 0.0)
         meilleur = (base, 0.0, 0.0, 0.0)
         pas = max(1.0, self.taille_case)
-        for dx in (-6, -4, -2, 0, 2, 4, 6):
-            for dy in (-6, -4, -2, 0, 2, 4, 6):
-                for dt in (-6, -4, -2, 0, 2, 4, 6):
+        for dx in (-5, -3, -1, 0, 1, 3, 5):
+            for dy in (-5, -3, -1, 0, 1, 3, 5):
+                for dt in (-4, -2, 0, 2, 4):
                     s = score(float(dx), float(dy), float(dt))
                     if s > meilleur[0]:
                         meilleur = (s, float(dx), float(dy), float(dt))
@@ -203,7 +229,7 @@ class Carte(object):
         for dx in (bx - pas / 2, bx, bx + pas / 2):
             for dy in (by - pas / 2, by, by + pas / 2):
                 for dt in (bt - 1, bt, bt + 1):
-                    if abs(dx) > 7 or abs(dy) > 7 or abs(dt) > 7:
+                    if abs(dx) > 5 or abs(dy) > 5 or abs(dt) > 4:
                         continue
                     s = score(dx, dy, float(dt))
                     if s > meilleur[0]:
@@ -211,7 +237,7 @@ class Carte(object):
         # Gain exige, et recouvrement reel avec la carte connue :
         # sans assez d'extremites deja sur des obstacles connus, le
         # "meilleur" decalage serait du hasard (nouvelle zone).
-        if base < 0.5 * len(pts_ref) or meilleur[0] < base * 1.08 + 4:
+        if base < 0.6 * len(pts_ref) or meilleur[0] < base * 1.12 + 6:
             self.derniere_correction = (0.0, 0.0, 0.0)
             return self.derniere_correction
         _, dx, dy, dt = meilleur
@@ -242,36 +268,41 @@ class Carte(object):
             dist = pas
             while dist <= portee_libre:
                 fiabilite = 1.0 - 0.6 * (dist / DIST_LIBRE_FIABLE_CM)
-                poids = -0.55 * fiabilite
+                poids = -0.38 * fiabilite
                 gx, gy = cx + dist * ux, cy + dist * uy
                 cell = self.cellule(gx, gy)
                 if poids < libres.get(cell, 0.0):
                     libres[cell] = poids
                 # Cone : voisins lateraux seulement quand le cone est
                 # assez large, avec un poids plus faible.
-                if dist * 0.026 > t * 0.6:
+                if dist > 60 and dist * 0.026 > t * 0.6:
                     for sgn in (-1, 1):
                         cell2 = self.cellule(gx + sgn * t * px,
                                              gy + sgn * t * py)
-                        if poids * 0.4 < libres.get(cell2, 0.0):
-                            libres[cell2] = poids * 0.4
+                        if poids * 0.25 < libres.get(cell2, 0.0):
+                            libres[cell2] = poids * 0.25
                 dist += pas
             if 2 < d <= DIST_OBSTACLE_MAX_CM:
                 if d <= 120:
-                    poids = 1.15
+                    poids = 1.0
                 elif d <= 160:
-                    poids = 0.8
+                    poids = 0.65
                 else:
-                    poids = 0.55
+                    poids = 0.45
                 # Point pousse d'une demi-case dans le mur : la case
                 # obstacle est cote mur, pas dans la piece libre.
-                cell = self.cellule(cx + (d + t * 0.75) * ux,
-                                    cy + (d + t * 0.75) * uy)
+                cell = self.cellule(cx + (d + t * 0.5) * ux,
+                                    cy + (d + t * 0.5) * uy)
                 if poids > obstacles.get(cell, 0.0):
                     obstacles[cell] = poids
+                if d <= 80:
+                    self.obstacles_proches[cell] = self.nb_scans + 30
         for (i, j), poids in libres.items():
-            if (i, j) not in obstacles:
-                self._ajouter(i, j, poids)
+            if (i, j) in obstacles:
+                continue
+            if self.obstacles_proches.get((i, j), -1) > self.nb_scans:
+                continue  # pied de chaise proche : pas d'effacement
+            self._ajouter(i, j, poids)
         for (i, j), poids in obstacles.items():
             self._ajouter(i, j, poids)
         # Le robot lui-meme occupe du libre.
@@ -521,8 +552,12 @@ class Capteurs(object):
         self.distance_bas = None
         self.distance_arriere = None
         self.ligne = None
+        self.ligne_precedente = None
         self.gyro_deg = None
         self.drift_deg = None
+        self.scan_id = None
+        self.accel = None            # dict x/y/z/norme/choc ou None
+        self.accel_disponible = False
 
     def maj(self, donnees):
         if not isinstance(donnees, dict):
@@ -532,9 +567,29 @@ class Capteurs(object):
                                for d in avant]
         self.distance_bas = donnees.get("bas")
         self.distance_arriere = donnees.get("arriere")
+        self.ligne_precedente = self.ligne
         self.ligne = donnees.get("ligne")
         self.gyro_deg = donnees.get("gyro_deg")
         self.drift_deg = donnees.get("drift_deg")
+        self.scan_id = donnees.get("scan_id")
+        self.accel = donnees.get("accel")
+        self.accel_disponible = bool(donnees.get("accel_disponible"))
+
+    def vide_devant(self):
+        """Capteur bas : sol normal ~quelques cm, vide si tres grand."""
+        try:
+            return self.distance_bas is not None and \
+                float(self.distance_bas) > 12.0
+        except Exception:
+            return False
+
+    def choc(self):
+        return bool(isinstance(self.accel, dict) and
+                    self.accel.get("choc"))
+
+    def transition_ligne(self):
+        return self.ligne_precedente is not None and \
+            self.ligne != self.ligne_precedente
 
     def degagement(self, servo_debut, servo_fin):
         """Plus petite distance mesuree dans un secteur servo, cm."""
@@ -561,10 +616,137 @@ class Mbot(object):
         self.cycle = 0
         self.poses_recentes = []
         self.liste_noire = []        # (x, y, cycle_expiration)
-        self.dernieres_consignes = []
+        self.dernieres_consignes = []  # (cons, val) recents
         self.cible_frontiere = None   # cible persistante anti-voltige
         self.cible_cycle = -99
+        # Machine d'etats navigation : exploration / evasion / stop.
+        self.nav_etat = "exploration"
+        self.evasion_cote = 0         # +1 gauche, -1 droite, verrouille
+        self.evasion_etape = None     # recul / tourne / sortie
+        self.evasion_cycles = 0
+        self.evasion_rotations = 0
+        self.evasion_raison = ""
+        self.stop_terminal = False
+        self.stop_raison = ""
+        self.pose_progression = (0.0, 0.0)
+        self.cycles_sans_progression = 0
+        self.journal = []             # commande vs mesure, par cycle
+        self.dernier_scan_cle = None
+        self.scans_ignores = 0
+        self.reperes_ligne = []
         self.verrou = threading.Lock()
+
+    # -- journal commande / mesure ---------------------------------------
+    def journaliser(self, evenement):
+        evenement = dict(evenement)
+        evenement.setdefault("cycle", self.cycle)
+        evenement.setdefault("etat_nav", self.nav_etat)
+        evenement.setdefault("pose", [round(self.carte.x, 1),
+                                      round(self.carte.y, 1),
+                                      round(self.carte.theta, 1)])
+        self.journal.append(evenement)
+        self.journal = self.journal[-80:]
+        return evenement
+
+    def _emettre(self, cons, val):
+        self.dernieres_consignes.append((cons, float(val)))
+        self.dernieres_consignes = self.dernieres_consignes[-12:]
+        self.journaliser({"type": "consigne", "cons": cons,
+                          "val": round(float(val), 1),
+                          "capteurs": {
+                              "avant_cm": round(
+                                  self.capteurs.degagement(70, 110), 1),
+                              "arriere_cm": self.capteurs.distance_arriere,
+                              "bas_cm": self.capteurs.distance_bas,
+                              "ligne": self.capteurs.ligne,
+                              "gyro_deg": self.capteurs.gyro_deg,
+                              "drift_deg": self.capteurs.drift_deg,
+                              "accel": self.capteurs.accel}})
+        return (cons, val)
+
+    def _stop(self, raison):
+        self.nav_etat = "stop"
+        self.stop_terminal = True
+        self.stop_raison = raison
+        self.etat = "stop terminal : " + raison
+        return self._emettre("stop", 0)
+
+    # -- evasion d'angle ---------------------------------------------------
+    def _entrer_evasion(self, raison):
+        if self.nav_etat == "evasion":
+            return
+        gauche = self.capteurs.degagement(115, 160)
+        droite = self.capteurs.degagement(20, 65)
+        # UN cote, choisi une fois sur le degagement lateral reel,
+        # puis verrouille jusqu'a la sortie. Jamais d'alternance.
+        self.evasion_cote = 1 if gauche >= droite else -1
+        self.evasion_etape = "recul"
+        self.evasion_cycles = 0
+        self.evasion_rotations = 0
+        self.evasion_raison = raison
+        self.nav_etat = "evasion"
+        self.cible_frontiere = None
+        r = math.radians(self.carte.theta)
+        self.liste_noire.append(
+            (self.carte.x + 30 * math.cos(r),
+             self.carte.y + 30 * math.sin(r), self.cycle + 30))
+        self.journaliser({"type": "evasion_debut", "raison": raison,
+                          "cote": "gauche" if self.evasion_cote > 0
+                          else "droite",
+                          "deg_gauche_cm": round(gauche, 1),
+                          "deg_droite_cm": round(droite, 1)})
+
+    def _consigne_evasion(self, deg_avant):
+        while True:
+            self.evasion_cycles += 1
+            if self.evasion_cycles > EVASION_CYCLES_MAX:
+                return self._stop(
+                    "evasion d'angle echouee apres %d cycles (%s), "
+                    "robot arrete proprement, deplacer le robot ou "
+                    "appuyer sur B apres degagement"
+                    % (EVASION_CYCLES_MAX, self.evasion_raison))
+            if deg_avant >= DEGAGEMENT_SORTIE_CM and \
+                    self.evasion_etape in ("tourne", "sortie"):
+                avance = max(15.0, min(30.0, deg_avant - 18.0))
+                self.journaliser({"type": "evasion_sortie",
+                                  "cycles": self.evasion_cycles,
+                                  "avance_cm": round(avance, 1)})
+                self.nav_etat = "exploration"
+                self.evasion_etape = None
+                self.evasion_cycles = 0
+                self.cycles_sans_progression = 0
+                return self._emettre("avance", round(avance, 1))
+            if self.evasion_etape == "recul":
+                arriere = self.capteurs.distance_arriere
+                try:
+                    arriere = float(arriere)
+                except Exception:
+                    arriere = -1.0
+                self.evasion_etape = "tourne"
+                if arriere > MARGE_ARRIERE_CM + 8.0:
+                    recul = min(RECUL_MAX_CM, arriere - MARGE_ARRIERE_CM)
+                    return self._emettre("avance", -round(recul, 1))
+                continue  # arriere bloque/inconnu : tourner, meme cote
+            if self.evasion_etape == "tourne":
+                self.evasion_etape = "sortie"
+                self.evasion_rotations = \
+                    getattr(self, "evasion_rotations", 0) + 1
+                angle = 75.0 if self.evasion_rotations == 1 else 45.0
+                return self._emettre(
+                    "tourne", self.evasion_cote * angle)
+            # Etape sortie mais devant toujours bloque : reculer encore
+            # puis retenter du MEME cote. L'ancien code inversait
+            # l'angle ici, d'ou l'oscillation +60/-60 du test reel.
+            self.evasion_etape = "recul"
+
+    def _oscillation_detectee(self):
+        tournes = [v for (c, v) in self.dernieres_consignes
+                   if c == "tourne" and abs(v) >= 30]
+        if len(tournes) < 4:
+            return False
+        derniers = tournes[-4:]
+        return all(derniers[i] * derniers[i + 1] < 0
+                   for i in range(3))
 
     # -- pose depuis result_act ------------------------------------------
     def appliquer_resultat(self, cons, val, resultat):
@@ -575,6 +757,8 @@ class Mbot(object):
         l'id de la consigne) du programme d'origine.
         """
         with self.verrou:
+            pose_avant = (self.carte.x, self.carte.y, self.carte.theta)
+            mesure = {}
             if cons == "avance":
                 dist = None
                 if isinstance(resultat, dict):
@@ -606,6 +790,45 @@ class Mbot(object):
                     angle = val
                 self.carte.theta = normaliser_angle(
                     self.carte.theta + float(angle))
+            if isinstance(resultat, dict):
+                mesure = {
+                    "ok": resultat.get("ok"),
+                    "raison": resultat.get("raison"),
+                    "distance_encodeurs_cm":
+                        resultat.get("distance_encodeurs_cm"),
+                    "distance_arriere_cm":
+                        resultat.get("distance_arriere_cm"),
+                    "angle_gyro_deg": resultat.get(
+                        "angle_gyro_deg",
+                        resultat.get("angle_tourne_deg")),
+                    "rotation_encodeurs_deg":
+                        resultat.get("rotation_encodeurs_deg"),
+                    "gyro_deg": resultat.get("gyro_deg"),
+                    "drift_deg": resultat.get("drift_deg"),
+                    "ligne": resultat.get("ligne"),
+                    "accel": resultat.get("accel"),
+                }
+            if cons == "tourne" and mesure.get("angle_gyro_deg") is not None:
+                mesure["ecart_commande_gyro_deg"] = round(
+                    float(mesure["angle_gyro_deg"]) - float(val), 1)
+                if mesure.get("rotation_encodeurs_deg") is not None:
+                    mesure["ecart_gyro_encodeurs_deg"] = round(
+                        float(mesure["angle_gyro_deg"]) -
+                        float(mesure["rotation_encodeurs_deg"]), 1)
+            deplacement = math.hypot(self.carte.x - pose_avant[0],
+                                     self.carte.y - pose_avant[1])
+            if deplacement >= 5.0:
+                self.cycles_sans_progression = 0
+                self.pose_progression = (self.carte.x, self.carte.y)
+            elif cons in ("avance", "tourne"):
+                self.cycles_sans_progression += 1
+            self.journaliser({
+                "type": "resultat", "cons": cons,
+                "val_commandee": round(float(val), 1),
+                "mesure": mesure,
+                "deplacement_pose_cm": round(deplacement, 1),
+                "cycles_sans_progression":
+                    self.cycles_sans_progression})
             self.poses_recentes.append((self.carte.x, self.carte.y))
             self.poses_recentes = self.poses_recentes[-30:]
 
@@ -681,6 +904,36 @@ class Mbot(object):
         with self.verrou:
             carte = self.carte
             deg_avant = self.capteurs.degagement(70, 110)
+            if self.stop_terminal:
+                return self._stop(self.stop_raison)
+            # Fusion capteurs legere, avant toute exploration.
+            if self.capteurs.transition_ligne():
+                self.reperes_ligne.append(
+                    (round(carte.x, 1), round(carte.y, 1),
+                     self.capteurs.ligne, self.cycle))
+                self.journaliser({"type": "repere_ligne",
+                                  "ligne": self.capteurs.ligne})
+            if self.capteurs.vide_devant():
+                self._entrer_evasion(
+                    "capteur bas %.1f cm : vide/bord probable"
+                    % float(self.capteurs.distance_bas))
+            elif self.capteurs.choc():
+                self._entrer_evasion("accelerometre : choc detecte")
+            elif self._oscillation_detectee():
+                self._entrer_evasion(
+                    "oscillation de rotations detectee par watchdog")
+            elif deg_avant < DEGAGEMENT_BLOQUE_CM:
+                self._entrer_evasion(
+                    "devant bloque a %.1f cm" % deg_avant)
+            elif self.cycles_sans_progression >= SANS_PROGRESSION_MAX:
+                self._entrer_evasion(
+                    "%d cycles sans progression de pose"
+                    % self.cycles_sans_progression)
+            if self.nav_etat == "evasion":
+                self.etat = "evasion d'angle (%s, cote %s)" % (
+                    self.evasion_raison,
+                    "gauche" if self.evasion_cote > 0 else "droite")
+                return self._consigne_evasion(deg_avant)
             bloquees = self._cases_bloquees()
             # Le robot est la ou il est : sa case n'est jamais bloquee.
             bloquees.discard(carte.cellule(carte.x, carte.y))
@@ -750,8 +1003,8 @@ class Mbot(object):
                     self.cible_frontiere = cible
                     self.cible_cycle = self.cycle
             if cible is None:
-                self.etat = "carte terminee (plus de frontiere atteignable)"
-                return ("stop", 0)
+                return self._stop(
+                    "carte terminee, plus de frontiere atteignable")
             # Chemin vers la frontiere, point de visee a 20-40 cm.
             chemin = [parents_frontiere.get(cible, cible)]
             while chemin[-1] in parents:
@@ -772,29 +1025,52 @@ class Mbot(object):
             cap_vise = math.degrees(math.atan2(dy, dx))
             ecart = normaliser_angle(cap_vise - carte.theta)
             tourne_recent = bool(self.dernieres_consignes) and \
-                self.dernieres_consignes[-1] == "tourne"
-            if abs(ecart) > 20 and not tourne_recent:
-                consigne = ("tourne", round(max(-120.0, min(120.0, ecart)), 1))
-            else:
-                avance = max(self.avance_min_cm,
-                             min(self.avance_max_cm, dist_visee))
-                # Ne pas foncer dans ce que le scan voit devant.
-                if deg_avant < avance + 18:
-                    avance = deg_avant - 18
-                if avance < 12:
-                    # Coince devant : tourner vers le cote le plus libre.
-                    gauche = self.capteurs.degagement(115, 160)
-                    droite = self.capteurs.degagement(20, 65)
-                    angle = 60.0 if gauche >= droite else -60.0
-                    if tourne_recent:
-                        angle = -angle
-                    consigne = ("tourne", angle)
-                else:
-                    consigne = ("avance", round(float(avance), 1))
-            self.dernieres_consignes.append(consigne[0])
-            self.dernieres_consignes = self.dernieres_consignes[-6:]
+                self.dernieres_consignes[-1][0] == "tourne"
             self.etat = "exploration, cycle %d" % self.cycle
-            return consigne
+            if abs(ecart) > 20 and not tourne_recent:
+                return self._emettre(
+                    "tourne",
+                    round(max(-120.0, min(120.0, ecart)), 1))
+            avance = max(self.avance_min_cm,
+                         min(self.avance_max_cm, dist_visee))
+            if self.capteurs.transition_ligne():
+                avance = min(avance, 20.0)  # repere sol : pas prudent
+            # Ne pas foncer dans ce que le scan voit devant.
+            if deg_avant < avance + 18:
+                avance = deg_avant - 18
+            if avance < 12:
+                # Angle bloque : machine d'evasion, jamais l'ancien
+                # tourne +-60 inverse a chaque cycle.
+                self._entrer_evasion(
+                    "avance impossible, devant %.1f cm" % deg_avant)
+                return self._consigne_evasion(deg_avant)
+            return self._emettre("avance", round(float(avance), 1))
+
+    def integrer_scan_unique(self):
+        """Integre le scan courant une seule fois.
+
+        Cle = scan_id robot si present, sinon mesures arrondies + pose.
+        Un scan renvoye apres reconnexion/stop ne doit pas etre
+        reintegre : c'etait une source de murs doubles/epaissis.
+        Renvoie True si integre, False si doublon ignore.
+        """
+        mesures = self.capteurs.distance_avant
+        if not mesures:
+            return False
+        if self.capteurs.scan_id is not None:
+            cle = ("scan_id", self.capteurs.scan_id)
+        else:
+            cle = ("mesures", tuple(round(float(d), 1) for d in mesures),
+                   round(self.carte.x), round(self.carte.y),
+                   round(self.carte.theta))
+        if cle == self.dernier_scan_cle:
+            self.scans_ignores += 1
+            self.journaliser({"type": "scan_doublon_ignore",
+                              "scan_id": self.capteurs.scan_id})
+            return False
+        self.dernier_scan_cle = cle
+        self.carte.integrer_scan(mesures)
+        return True
 
     # -- boucle protocole ---------------------------------------------------
     def boucle_client(self, max_cycles=None):
@@ -815,9 +1091,8 @@ class Mbot(object):
                 continue
             with self.verrou:
                 self.capteurs.maj(donnees["donnees"])
-                if self.capteurs.distance_avant:
-                    self.carte.integrer_scan(self.capteurs.distance_avant)
                 self.cycle += 1
+                self.integrer_scan_unique()
                 try:
                     self.carte.enregistrer()
                 except Exception as e:
@@ -826,14 +1101,20 @@ class Mbot(object):
                 self.etat = "pause (page web)"
                 time.sleep(0.3)
             cons, val = self.calculer_consigne()
-            print("Consigne cycle %d : %s %s" % (self.cycle, cons, val))
+            print("Cycle %d [%s] consigne %s %s | avant %.1f cm, "
+                  "arriere %s cm, bas %s cm, ligne %s, gyro %s, "
+                  "drift %s" % (
+                      self.cycle, self.nav_etat, cons, val,
+                      self.capteurs.degagement(70, 110),
+                      self.capteurs.distance_arriere,
+                      self.capteurs.distance_bas,
+                      self.capteurs.ligne,
+                      self.capteurs.gyro_deg,
+                      self.capteurs.drift_deg))
             message = comm.creer_message(
                 comm.nouvel_id(), "consigne",
                 {"cons": cons, "val": val}, True)
             comm.envoyer_avec_ack(message)
-            if cons == "stop":
-                faits += 1
-                break
             donnees = comm.recevoir(timeout=240)
             if donnees["type"] == "result_act":
                 resultat = donnees["donnees"]
@@ -852,7 +1133,15 @@ class Mbot(object):
                 # Message inattendu : le remettre en file pour le cycle
                 # suivant plutot que le perdre.
                 comm._en_attente.insert(0, donnees)
+            if self.journal and self.journal[-1].get("type") == "resultat":
+                print("  mesure :", self.journal[-1].get("mesure"))
             faits += 1
+            if cons == "stop":
+                # Stop terminal : resultat consomme, session fermee
+                # proprement. Le robot attend le bouton B, il ne se
+                # reconnecte pas tout seul en boucle stop/reconnexion.
+                print("Stop terminal :", self.stop_raison)
+                break
         return faits
 
     def servir(self):
@@ -895,11 +1184,21 @@ class Mbot(object):
                 "pose": {"x": round(carte.x, 1), "y": round(carte.y, 1),
                          "theta": round(carte.theta, 1)},
                 "correction_scan": carte.derniere_correction,
-                "capteurs": {"bas": self.capteurs.distance_bas,
+                "nav_etat": self.nav_etat,
+                "stop_raison": self.stop_raison,
+                "journal": self.journal[-14:],
+                "scans_ignores": self.scans_ignores,
+                "reperes_ligne": self.reperes_ligne[-20:],
+                "capteurs": {"avant_cm": round(
+                                 self.capteurs.degagement(70, 110), 1),
+                             "bas": self.capteurs.distance_bas,
                              "arriere": self.capteurs.distance_arriere,
                              "ligne": self.capteurs.ligne,
                              "gyro_deg": self.capteurs.gyro_deg,
-                             "drift_deg": self.capteurs.drift_deg},
+                             "drift_deg": self.capteurs.drift_deg,
+                             "accel": self.capteurs.accel,
+                             "accel_disponible":
+                                 self.capteurs.accel_disponible},
                 "statistiques": carte.statistiques(),
                 "segments": carte.segments_murs(),
                 "historique": carte.historique[-200:],
@@ -946,6 +1245,8 @@ PAGE_HTML = """<!DOCTYPE html>
   <button class="secondaire" id="sauver">Enregistrer la carte</button></div>
   <div><button class="secondaire" id="reset">Nouvelle carte</button></div>
   <p id="capteurs" style="font-size:13px;color:#9ca3af"></p>
+  <label>Journal commande / mesure (rotation ou derive ?)</label>
+  <pre id="journal" style="font-size:11px;white-space:pre-wrap;color:#d1d5db"></pre>
   <p style="font-size:13px;color:#9ca3af">Carte nette : seules les cases
   libre / obstacle sont dessinees, aucun rayon de capteur.</p>
  </div>
@@ -971,8 +1272,13 @@ async function maj(){
    ' cm · cap '+d.pose.theta+'°';
   document.getElementById('pause').textContent=d.pause?'Reprendre':'Pause';
   document.getElementById('capteurs').textContent=
-   'bas '+d.capteurs.bas+' cm · arrière '+d.capteurs.arriere+
-   ' cm · ligne '+d.capteurs.ligne+' · drift '+d.capteurs.drift_deg+'°';
+   'état '+d.nav_etat+' · avant '+d.capteurs.avant_cm+' cm · bas '+
+   d.capteurs.bas+' cm · arrière '+d.capteurs.arriere+
+   ' cm · ligne '+d.capteurs.ligne+' · gyro '+d.capteurs.gyro_deg+
+   '° · drift '+d.capteurs.drift_deg+'° · accel '+
+   (d.capteurs.accel_disponible?JSON.stringify(d.capteurs.accel):'non exposé');
+  document.getElementById('journal').textContent=
+   (d.journal||[]).map(j=>JSON.stringify(j)).join('\n');
   ctx.fillStyle='#0b1220';ctx.fillRect(0,0,cv.width,cv.height);
   if(!d.cases.length)return;
   const t=d.taille_case_cm;
@@ -1055,6 +1361,16 @@ def creer_serveur_http(robot, port=PORT_HTTP):
                     robot.liste_noire = []
                     robot.cycle = 0
                     robot.cible_frontiere = None
+                    robot.nav_etat = "exploration"
+                    robot.stop_terminal = False
+                    robot.stop_raison = ""
+                    robot.evasion_etape = None
+                    robot.evasion_cycles = 0
+                    robot.cycles_sans_progression = 0
+                    robot.journal = []
+                    robot.dernier_scan_cle = None
+                    robot.scans_ignores = 0
+                    robot.reperes_ligne = []
             self._json({"ok": True})
 
     return ThreadingHTTPServer(("0.0.0.0", port), Gestionnaire)

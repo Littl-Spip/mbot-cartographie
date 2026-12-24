@@ -1,4 +1,4 @@
-# mBot2 — Cartographie de chambre (base cousin, corrigée et accélérée)
+# mBot2 — Cartographie de chambre (base cousin, correction angles 2026-12-24)
 
 Cartographie autonome d'une chambre avec un **mBot2 / CyberPi** et un PC.
 Cette version reprend la base des programmes du cousin
@@ -22,14 +22,17 @@ TCP **port 5001**, un message JSON par ligne :
 ```
 
 Types : `affiche`, `capteurs` (`avant` = **141 mesures en cm**, servo
-20°→160°, plus `bas`, `arriere`, `ligne`, `gyro_deg`, `drift_deg`),
+20°→160°, plus `scan_id`, `bas`, `arriere`, `ligne`, `gyro_deg`,
+`drift_deg`, `accel`/`accel_disponible`),
 `consigne` (`{"cons": "avance"/"tourne"/"stop", "val": cm ou degrés}`),
 `result_act`, `ack` (`donnees = "OK"`).
 
 Nouveauté compatible : `result_act` renvoie un dictionnaire de mesures
 réelles (`id_consigne`, `ok`, `raison`, `distance_encodeurs_cm`,
-`distance_arriere_cm`, `angle_tourne_deg`, `gyro_deg`, `drift_deg`,
-`duree_s`, `ligne`). Le serveur accepte aussi l'ancien format du cousin
+`distance_gauche_cm`, `distance_droite_cm`,
+`rotation_encodeurs_deg`, `angle_gyro_deg`, `distance_arriere_cm`,
+`gyro_deg`, `drift_deg`, `duree_s`, `ligne`, `bas`, `arriere`,
+`accel`). Le serveur accepte aussi l'ancien format du cousin
 (`donnees` = juste l'id de la consigne).
 
 Classes conservées des deux côtés : `Capteurs`, `Communication`,
@@ -130,10 +133,16 @@ nouveau (dict), messages collés/coupés des deux côtés, page HTTP +
 
 ## Limites honnêtes
 
-- **Non testé sur le vrai robot** : signes du gyro et des moteurs repris
-  du cousin, stabilisation servo 0,025 s à valider (si les mesures
-  deviennent floues, passer `STAB_SCAN_S` à 0,04 dans `mbot_cyberpi.py`).
-  Premier essai : petit espace dégagé, main près du bouton A.
+- **Version corrigée non retestée sur le vrai robot** : la version
+  précédente a été testée le 2026-12-23 (angles bloqués, carte en
+  arcs) ; la correction ci-dessus est prouvée en simulation seulement.
+  Signes gyro/moteurs repris du cousin, stabilisation servo 0,025 s à
+  revalider (si mesures floues, `STAB_SCAN_S` à 0,04). Premier essai :
+  petit espace dégagé, main près du bouton A.
+- **Accéléromètre** : nom d'API exact non vérifié dans la doc publique
+  consultée ; le robot sonde défensivement et rapporte
+  `accel_disponible`. Si la page HTML affiche « non exposé », ce
+  capteur n'est pas branché et le choc ne déclenchera pas d'évasion.
 - La carte ne voit que les surfaces : l'intérieur d'une chaise reste
   « inconnu », mais il est entouré d'obstacles gonflés, donc évité.
 - Au-delà de 150 cm le libre n'est plus garanti, au-delà de 200 cm les
@@ -142,3 +151,81 @@ nouveau (dict), messages collés/coupés des deux côtés, page HTTP +
 - La dérive est réduite (encodeurs + gyro + drift + scan-matching),
   pas supprimée : sur une longue exploration, la carte peut rester
   décalée de quelques centimètres par endroits.
+
+
+## Correction du test réel du 2026-12-23 (angles, capteurs, journal)
+
+Le test réel avait montré : oscillation parfaite `tourne +60 / -60`
+répétée dans un angle, boucles `stop` + reconnexion, carte déformée
+en arcs. Cause racine trouvée dans le code : quand l'avance devenait
+impossible, le PC tournait de ±60° vers le côté libre **et inversait
+l'angle si la consigne précédente était déjà un tourne**. Aucun état
+d'évasion, aucun recul, aucune mémoire du côté choisi.
+
+Correction, sans repartir de zéro (base cousin conservée) :
+
+- **Machine d'états d'évasion d'angle bornée** : devant bloqué
+  (< 30 cm), vide capteur bas, choc accéléromètre, oscillation de
+  rotations ou 6 cycles sans progression → évasion. Recul d'abord si
+  le capteur arrière le permet (marge 18 cm gardée), **un seul côté
+  d'évasion choisi sur le dégagement latéral puis verrouillé**,
+  rotation 75° puis 45° du même côté si besoin, avance franche de
+  sortie dès 38 cm de dégagement, zone devant mise en liste noire
+  temporaire. **Interdiction stricte d'alterner +60/-60.** Borne dure
+  6 cycles d'évasion, ensuite **stop terminal expliqué** : jamais
+  5 minutes dans un angle.
+- **Stop terminal propre** : le PC consomme le résultat, ferme la
+  session, le robot affiche « Terminé » et attend le **bouton B**.
+  Plus de boucle reconnexion/stop.
+- **Journal anti-confusion** console + page HTML : à chaque cycle,
+  état navigation (exploration/évasion/stop), consigne commandée,
+  capteurs, puis mesure réelle : distance encodeurs, angle gyro,
+  rotation encodeurs différentielle, drift estimé, écarts
+  commandé/gyro et gyro/encodeurs. On voit donc si le robot a tourné
+  parce qu'on le lui a demandé, ou s'il a dérivé/patiné.
+- **Carte** : scan intégré une seule fois (`scan_id`, doublon après
+  reconnexion ignoré), libre fiable ramené à 120 cm, obstacle à
+  180 cm, cône libre réduit, médiane locale au loin seulement,
+  scan-matching borné ±5 cm / ±4° avec gain exigé plus strict,
+  obstacle proche (pied de chaise) protégé 30 scans contre
+  l'effacement par les rayons libres suivants.
+
+### Rôle de chaque capteur (aucun décoratif)
+
+| Capteur | Rôle réel |
+|---|---|
+| Ultrason avant servo 141 mesures | Carte, dégagement devant/latéral, choix du côté d'évasion |
+| Ultrason arrière | Recul d'évasion sécurisé, recalibration distance du cousin, arrêt recul |
+| Distance bas | Vide/bord : arrêt avance/recul, déclenche évasion |
+| Quad RGB ligne | Repère sol journalisé à chaque transition, pas prudent 20 cm au cycle de transition |
+| Gyroscope | Cap, rotation mesurée, maintien de cap en avance |
+| Encodeurs EM1/EM2 | Distance, rotation différentielle, écart gyro/encodeurs = patinage |
+| Accéléromètre | Choc → évasion, **si** l'API CyberPi l'expose ; sinon `accel_disponible=false` affiché honnêtement, aucune mesure inventée |
+| Boutons A/B | A arrêt/restart immédiat, B départ et reprise après stop terminal |
+
+### Procédure de test réel après correction
+
+1. Petit espace dégagé, main près du bouton A, avance max 25 cm.
+2. Mettre volontairement le robot face à un angle à ~20 cm : il doit
+   reculer, tourner **une fois** du côté libre, puis avancer. Si la
+   console montre `+60/-60` alternés, arrêter et signaler : ce n'est
+   plus le comportement attendu.
+3. Vérifier le journal : consigne `tourne 75` puis mesure gyro proche
+   de 75 et rotation encodeurs ; un gros écart gyro/encodeurs =
+   patinage, un écart commandé/gyro = rotation incomplète.
+4. Laisser finir ou bloquer complètement l'évasion : stop terminal
+   expliqué, robot en attente du bouton B, pas de reconnexions.
+5. Seulement ensuite, chambre complète et pied de chaise au milieu.
+
+### Tests synthétiques de la correction (2026-12-24)
+
+Simulation déterministe, sortie 0 : ancienne règle reproduite
+(+60/-60, 26 cycles sans sortie) ; nouvel angle arrière libre sorti
+en 3 consignes (`avance -25`, `tourne +75`, `avance +30`) ; arrière
+bloqué sorti en 3 consignes du même côté (`tourne +75`, `tourne +45`,
+`avance +30`) ; évasion impossible arrêtée proprement en 3 consignes ;
+scan doublon ignoré ; stop terminal 1 consigne sans boucle ; capteur
+bas, choc accéléromètre et transition ligne déclenchent/journalisent ;
+chambre synthétique 300×240 cm, 9 scans, 11 192 cases libres,
+585 cases obstacle, pied de chaise conservé. `py_compile` serveur +
+robot OK. **Non retesté sur le vrai mBot2 après correction.**

@@ -28,6 +28,13 @@ Corrections par rapport a la version d'origine :
 - "result_act" renvoie maintenant un dictionnaire de mesures reelles
   (encodeurs, gyro, drift...) en plus de l'id de la consigne ; le PC
   accepte aussi l'ancien format (juste l'id).
+- correction du test reel du 2026-12-23 : recul securise par le
+  capteur arriere, arret sur vide capteur bas, rotation encodeurs
+  differentielle renvoyee au PC pour distinguer rotation commandee,
+  rotation gyro et derive, scan_id anti-doublon, accelerometre lu si
+  l'API CyberPi l'expose (sinon accel_disponible=False, honnete),
+  stop terminal : le robot attend le bouton B au lieu de se
+  reconnecter en boucle.
 - aucun pickle, aucun mot de passe / IP en dur dans ce fichier livre.
 """
 import math
@@ -254,6 +261,43 @@ class Capteurs(object):
         except Exception:
             return -1
 
+    def acceleration(self):
+        """Accelerometre si l'API CyberPi l'expose, sinon None.
+
+        Le nom exact n'est pas dans le code du cousin et n'a pas pu
+        etre verifie dans la doc publique : on sonde defensivement
+        les noms plausibles dans l'espace cyberpi importe, sans
+        jamais planter. Si rien ne repond, le PC recoit
+        accel_disponible=False et n'invente aucune mesure.
+        Renvoie {x, y, z, norme, choc} ou None.
+        """
+        for nom in ("get_acceleration", "get_accel", "acceleration"):
+            fn = globals().get(nom)
+            if fn is None:
+                continue
+            try:
+                brut = fn()
+            except Exception:
+                continue
+            try:
+                if isinstance(brut, dict):
+                    x = float(brut.get("x", 0))
+                    y = float(brut.get("y", 0))
+                    z = float(brut.get("z", 0))
+                else:
+                    x, y, z = (float(brut[0]), float(brut[1]),
+                               float(brut[2]))
+            except Exception:
+                continue
+            norme = math.sqrt(x * x + y * y + z * z)
+            # Echelle inconnue (g ou m/s2) : choc = ecart franc a la
+            # gravite attendue dans l'une ou l'autre echelle.
+            choc = abs(norme - 1.0) > 0.45 and abs(norme - 9.81) > 4.0
+            return {"x": round(x, 3), "y": round(y, 3),
+                    "z": round(z, 3), "norme": round(norme, 3),
+                    "choc": bool(choc)}
+        return None
+
 
 class Communication(object):
     """TCP vers le PC, protocole du cousin, buffer persistant."""
@@ -430,6 +474,7 @@ class Mbot(object):
         self.drift = 0.0          # derive gyro estimee, degres
         self.d_laterale_moy = 0.0
         self.dernier_resultat = {}
+        self.scan_id = 0
         try:
             console.set_font(12)
         except Exception:
@@ -482,6 +527,11 @@ class Mbot(object):
         resultat["gyro_deg"] = round(self.capteurs.rotation(), 1)
         resultat["drift_deg"] = round(self.drift, 2)
         resultat["ligne"] = self.capteurs.etat_ligne()
+        resultat["bas"] = self.capteurs.distance_bas()
+        resultat["arriere"] = self.capteurs.distance_arriere()
+        accel = self.capteurs.acceleration()
+        resultat["accel"] = accel
+        resultat["accel_disponible"] = accel is not None
         self.dernier_resultat = resultat
         return resultat
 
@@ -521,13 +571,26 @@ class Mbot(object):
             d_moy = (d_gauche + d_droite) / 2.0 * signe
             if d_moy >= cible:
                 break
-            if signe > 0 and time.time() - dernier_controle_avant > 0.45:
+            if time.time() - dernier_controle_avant > 0.45:
                 dernier_controle_avant = time.time()
-                d_avant = self.capteurs.distance(SERVO_CENTRE)
-                self.capteurs.aller_servo(SERVO_LATERAL)
-                if 0 < d_avant < DISTANCE_OBSTACLE_CM:
-                    raison = "obstacle devant %.0f cm" % d_avant
+                # Capteur bas : vide/bord, dans les deux sens.
+                d_bas = self.capteurs.distance_bas()
+                if d_bas > 12.0:
+                    raison = "vide capteur bas %.0f cm" % d_bas
                     break
+                if signe > 0:
+                    d_avant = self.capteurs.distance(SERVO_CENTRE)
+                    self.capteurs.aller_servo(SERVO_LATERAL)
+                    if 0 < d_avant < DISTANCE_OBSTACLE_CM:
+                        raison = "obstacle devant %.0f cm" % d_avant
+                        break
+                else:
+                    # Recul d'evasion : le capteur arriere garde la
+                    # marge, jamais de recul aveugle dans un mur.
+                    d_arriere = self.capteurs.distance_arriere()
+                    if 0 < d_arriere < DISTANCE_OBSTACLE_CM:
+                        raison = "obstacle derriere %.0f cm" % d_arriere
+                        break
             rotation_encodeurs = math.degrees(
                 (d_droite - d_gauche) / ECART_ROUES_CM) * signe
             rotation_gyro = _normaliser_angle(
@@ -569,17 +632,40 @@ class Mbot(object):
         if laterales:
             triees = sorted(laterales)
             self.d_laterale_moy = triees[len(triees) // 2]
+        try:
+            d_gauche = (mbot2.EM_get_angle("EM1") / 360.0) * \
+                CIRCONFERENCE_CM
+            d_droite = (-mbot2.EM_get_angle("EM2") / 360.0) * \
+                CIRCONFERENCE_CM
+            rotation_enc = math.degrees(
+                (d_droite - d_gauche) / ECART_ROUES_CM) * signe
+        except Exception:
+            d_gauche = d_droite = rotation_enc = 0.0
         return {
             "ok": raison == "ok",
             "raison": raison,
             "distance_encodeurs_cm": round(d_moy, 1),
+            "distance_gauche_cm": round(d_gauche * signe, 1),
+            "distance_droite_cm": round(d_droite * signe, 1),
+            "rotation_encodeurs_deg": round(rotation_enc, 1),
+            "angle_gyro_deg": round(_normaliser_angle(
+                self.capteurs.rotation() - yaw_depart), 1),
             "distance_arriere_cm": round(d_arriere_reelle, 1),
             "correction": round(self.correction, 3),
         }
 
     def tourner(self, cible_deg):
-        """Tourne de cible_deg (positif = gauche), gyro, tolerance 2 deg."""
+        """Tourne de cible_deg (positif = gauche), gyro, tolerance 2 deg.
+
+        Renvoie aussi la rotation differentielle des encodeurs :
+        gyro - encodeurs = patinage/derive, visible dans le journal PC.
+        """
         depart = self.capteurs.rotation()
+        try:
+            mbot2.EM_reset_angle("EM1")
+            mbot2.EM_reset_angle("EM2")
+        except Exception:
+            pass
         timeout = min(12.0, 3.0 + abs(cible_deg) / 25.0)
         debut = time.time()
         raison = "ok"
@@ -602,20 +688,38 @@ class Mbot(object):
             time.sleep(0.02)
         self.stopper()
         tourne = _normaliser_angle(self.capteurs.rotation() - depart)
+        try:
+            d_gauche = (mbot2.EM_get_angle("EM1") / 360.0) * \
+                CIRCONFERENCE_CM
+            d_droite = (-mbot2.EM_get_angle("EM2") / 360.0) * \
+                CIRCONFERENCE_CM
+            rotation_enc = math.degrees(
+                (d_droite - d_gauche) / ECART_ROUES_CM)
+        except Exception:
+            rotation_enc = 0.0
         return {
             "ok": raison == "ok",
             "raison": raison,
             "angle_tourne_deg": round(tourne, 1),
+            "angle_gyro_deg": round(tourne, 1),
+            "rotation_encodeurs_deg": round(rotation_enc, 1),
+            "ecart_gyro_encodeurs_deg": round(
+                tourne - rotation_enc, 1),
         }
 
     def envoyer_capteurs(self):
+        self.scan_id += 1
+        accel = self.capteurs.acceleration()
         donnees = {
+            "scan_id": self.scan_id,
             "avant": self.capteurs.scan_distance(),   # 141 mesures, cm
             "bas": self.capteurs.distance_bas(),
             "arriere": self.capteurs.distance_arriere(),
             "ligne": self.capteurs.etat_ligne(),
             "gyro_deg": round(self.capteurs.rotation(), 1),
             "drift_deg": round(self.drift, 2),
+            "accel": accel,
+            "accel_disponible": accel is not None,
         }
         message = self.com.creer_message(
             self.com.nouvel_id(), "capteurs", donnees, True)
@@ -654,6 +758,16 @@ class Mbot(object):
                     message = self.com.creer_message(
                         self.com.nouvel_id(), "result_act", payload, True)
                     self.com.envoyer_avec_ack(message)
+                    if cons == "stop":
+                        # Stop terminal propre : on n'envoie pas un
+                        # nouveau scan et on ne se reconnecte pas en
+                        # boucle. Bouton B = nouvelle session.
+                        afficher("Termine. Bouton B pour repartir")
+                        while not self.capteurs.bouton_b():
+                            self._verifier_bouton_a()
+                            time.sleep(0.05)
+                        afficher("Nouvelle session")
+                        break
                     self.envoyer_capteurs()
             except ArretDemande:
                 self.stopper()
